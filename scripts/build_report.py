@@ -44,6 +44,12 @@ def rows_from(path: str, columns: int) -> list:
     return rows
 
 
+def to_fix(result: dict) -> list:
+    """What is wrong with the note. Who chose the action isn't something to fix."""
+    reasons = result["review_reasons"]
+    return [r for r in reasons if r != "The model chose the action"] or reasons
+
+
 def sort_line(status: str, reason: str, result: dict | None) -> tuple:
     """Which outcome a queue row belongs to, and why."""
     if status in ("New", "InProgress"):
@@ -55,7 +61,7 @@ def sort_line(status: str, reason: str, result: dict | None) -> tuple:
     if result["status"] == "business_exception":
         return DECIDE, result["error"]
     if result["review"] == "flagged":
-        return FIX, "; ".join(result["review_reasons"])
+        return FIX, "; ".join(to_fix(result))
     return (CHECK if result["review"] == "routine" else RULES), result["reason"]
 
 

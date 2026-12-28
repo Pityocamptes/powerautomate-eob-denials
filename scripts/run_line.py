@@ -35,6 +35,12 @@ def run_agent(agent: str, *args: str) -> dict:
         return json.loads(out.read_text(encoding="utf-8"))
 
 
+def to_fix(result: dict) -> list:
+    """What is wrong with the note. Who chose the action isn't something to fix."""
+    reasons = result["review_reasons"]
+    return [r for r in reasons if r != "The model chose the action"] or reasons
+
+
 def judge(result: dict) -> tuple:
     """Turn the agent's status into what the queue should do, and why."""
     if result["status"] == "business_exception":
@@ -42,7 +48,7 @@ def judge(result: dict) -> tuple:
     if result["status"] != "success":
         return "retry", result.get("error") or f"Unexpected status {result['status']}"
     if result["review"] == "flagged":
-        return "needs_person", "Fix the note: " + "; ".join(result["review_reasons"])
+        return "needs_person", "Fix the note: " + "; ".join(to_fix(result))
     return "done", result["reason"]
 
 

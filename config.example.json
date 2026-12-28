@@ -3,6 +3,7 @@
   "agent_folder": "C:\\Users\\YourName\\Projects\\eob-denial-agent",
   "python_exe": "C:\\Users\\YourName\\Projects\\eob-denial-agent\\.venv\\Scripts\\python.exe",
   "facts_file": "C:\\Users\\YourName\\Projects\\eob-denial-agent\\denial_test_lines.csv",
+  "load_test_lines": "no",
   "max_tries": 3,
   "stop_after_errors": 6,
   "lines_per_run": 0,

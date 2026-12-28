@@ -59,6 +59,28 @@ LOOP FOREACH Pdf IN Pdfs
         File.WriteText File: LogFile TextToWrite: $'''%Stamp% %Pdf.Name%: %Eob.status%, %Eob.found% lines found, %AddedHere% added. %Eob.reason%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
     END
 END
+# --- Optional: add the generated denials, which cover the codes the sample PDFs don't have ---
+IF StopReason = $'''%''%''' THEN
+    IF Config.load_test_lines = $'''yes''' THEN
+        Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\test_lines.py\' --facts \'%Config.facts_file%\'; if ($answer) { $answer } else { \'{\"status\":\"stop\",\"reason\":\"Python did not run. Check python_exe in config.json.\",\"found\":0,\"lines\":[]}\' }''' ScriptOutput=> HelperOutput
+        Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> TestLines
+        IF TestLines.status = $'''stop''' THEN
+            SET StopReason TO TestLines.reason
+        END
+        SET AddedHere TO 0
+        LOOP FOREACH EobLine IN TestLines.lines
+            Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT LineRef FROM QueueLines WHERE LineRef = \'%EobLine.reference_sql%\'''' Timeout: 30 Result=> AlreadyQueued
+            IF AlreadyQueued.RowsCount = 0 THEN
+                Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''INSERT INTO QueueLines (LineRef, LineStatus, Tries, LineJson, AddedAt) VALUES (\'%EobLine.reference_sql%\', \'New\', 0, \'%EobLine.line_json_sql%\', Now())''' Timeout: 30 Result=> SqlResult
+                SET AddedHere TO AddedHere + 1
+            END
+        END
+        SET LinesAdded TO LinesAdded + AddedHere
+        DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+        Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+        File.WriteText File: LogFile TextToWrite: $'''%Stamp% Generated denials: %TestLines.found% found, %AddedHere% added. %TestLines.reason%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    END
+END
 Database.Close Connection: Queue
 # --- Say how it went ---
 SET Summary TO $'''%LinesAdded% lines added. PDFs: %PdfsRead% read, %PdfsForPerson% need a person, %PdfsSkipped% already done.'''
