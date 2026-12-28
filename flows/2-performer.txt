@@ -1,0 +1,89 @@
+# === FLOW 2: PERFORMER. Works the queue one line at a time. Run only one copy at once. ===
+# Change this one folder. Every other setting is in config.json.
+SET Root TO $'''C:\\Users\\Joshua\\Projects\\powerautomate-eob-denials'''
+File.ReadTextFromFile.ReadText File: $'''%Root%\\config.json''' Encoding: File.TextFileEncoding.UTF8 Content=> ConfigText
+Variables.ConvertJsonToCustomObject Json: ConfigText CustomObject=> Config
+SET LogFile TO $'''%Root%\\data\\logs\\performer.log'''
+SET LinesDone TO 0
+SET LinesForPerson TO 0
+SET LinesRetried TO 0
+SET LinesFailed TO 0
+SET ErrorsInARow TO 0
+SET StopReason TO $'''%''%'''
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [START] Performer: checking that the model is ready''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+# --- INIT: is the model ready? If not, stop before touching the queue ---
+Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\run_line.py\' --agent \'%Config.agent_folder%\' --check; if ($answer) { $answer } else { \'{\"outcome\":\"retry\",\"reason\":\"Python did not run. Check python_exe in config.json.\"}\' }''' ScriptOutput=> HelperOutput
+Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> Answer
+SET MaxPasses TO 0
+Database.Connect.Connect ConnectionString: $'''Provider=Microsoft.ACE.OLEDB.16.0;Data Source=%Root%\\data\\queue.accdb''' Connection=> Queue
+IF Answer.outcome = $'''ready''' THEN
+    # --- A line still InProgress was cut off by a crash, so put it back ---
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE QueueLines SET LineStatus = \'New\' WHERE LineStatus = \'InProgress\'''' Timeout: 30 Result=> SqlResult
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT COUNT(*) FROM QueueLines WHERE LineStatus = \'New\'''' Timeout: 30 Result=> Waiting
+    SET MaxPasses TO Waiting[0][0] * Config.max_tries
+    IF Config.lines_per_run > 0 THEN
+        SET MaxPasses TO Config.lines_per_run
+    END
+ELSE
+    SET StopReason TO Answer.reason
+END
+LOOP PassNumber FROM 1 TO MaxPasses STEP 1
+    # --- GET ITEM: lines with fewer tries go first, so a retry waits until the end ---
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT TOP 1 Id, LineRef, LineJson, Tries FROM QueueLines WHERE LineStatus = \'New\' ORDER BY Tries, Id''' Timeout: 30 Result=> Work
+    IF Work.RowsCount = 0 THEN
+        EXIT LOOP
+    END
+    SET LineId TO Work[0][0]
+    SET LineRef TO Work[0][1]
+    SET LineJson TO Work[0][2]
+    SET TryNumber TO Work[0][3] + 1
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE QueueLines SET LineStatus = \'InProgress\', Tries = %TryNumber%, StartedAt = Now() WHERE Id = %LineId%''' Timeout: 30 Result=> SqlResult
+    # --- PROCESS: the agent decides the action and drafts the note ---
+    File.WriteText File: $'''%Root%\\data\\run\\line.json''' TextToWrite: LineJson AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
+    Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\run_line.py\' --agent \'%Config.agent_folder%\' --line \'%Root%\\data\\run\\line.json\' --results \'%Root%\\data\\results\'; if ($answer) { $answer } else { \'{\"outcome\":\"retry\",\"details\":\"Python did not run\",\"reason\":\"Python did not run\",\"reason_sql\":\"Python did not run\"}\' }''' ScriptOutput=> HelperOutput
+    Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> Answer
+    # --- SET STATUS: done, to a person, or try again ---
+    IF Answer.outcome = $'''done''' THEN
+        SET NewStatus TO $'''Done'''
+        SET LinesDone TO LinesDone + 1
+        SET ErrorsInARow TO 0
+    ELSE
+        IF Answer.outcome = $'''needs_person''' THEN
+            SET NewStatus TO $'''NeedsPerson'''
+            SET LinesForPerson TO LinesForPerson + 1
+            SET ErrorsInARow TO 0
+        ELSE
+            SET ErrorsInARow TO ErrorsInARow + 1
+            IF TryNumber >= Config.max_tries THEN
+                SET NewStatus TO $'''Failed'''
+                SET LinesFailed TO LinesFailed + 1
+            ELSE
+                SET NewStatus TO $'''New'''
+                SET LinesRetried TO LinesRetried + 1
+            END
+        END
+    END
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE QueueLines SET LineStatus = \'%NewStatus%\', Reason = \'%Answer.reason_sql%\', FinishedAt = Now() WHERE Id = %LineId%''' Timeout: 30 Result=> SqlResult
+    DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+    Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+    File.WriteText File: LogFile TextToWrite: $'''%Stamp% %LineRef%, try %TryNumber%: %NewStatus%. %Answer.details%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    IF ErrorsInARow >= Config.stop_after_errors THEN
+        SET StopReason TO $'''%ErrorsInARow% errors in a row. The last was: %Answer.reason%'''
+        EXIT LOOP
+    END
+END
+Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT COUNT(*) FROM QueueLines WHERE LineStatus = \'New\'''' Timeout: 30 Result=> Waiting
+Database.Close Connection: Queue
+# --- Say how it went ---
+SET Summary TO $'''%LinesDone% done, %LinesForPerson% need a person, %LinesFailed% failed, %LinesRetried% put back to retry. %Waiting[0][0]% still waiting.'''
+IF StopReason <> $'''%''%''' THEN
+    SET Summary TO $'''STOPPED EARLY: %StopReason% %Summary%'''
+END
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [END] %Summary%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+IF Config.show_messages = $'''yes''' THEN
+    Display.ShowMessageDialog.ShowMessage Title: $'''Performer''' Message: Summary Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> Pressed
+END

@@ -1,0 +1,53 @@
+# === FLOW 3: REPORTER. Emails an Excel report of everything not reported yet. Safe to rerun. ===
+# Change this one folder. Every other setting is in config.json.
+SET Root TO $'''C:\\Users\\Joshua\\Projects\\powerautomate-eob-denials'''
+File.ReadTextFromFile.ReadText File: $'''%Root%\\config.json''' Encoding: File.TextFileEncoding.UTF8 Content=> ConfigText
+Variables.ConvertJsonToCustomObject Json: ConfigText CustomObject=> Config
+SET LogFile TO $'''%Root%\\data\\logs\\reporter.log'''
+SET LinesFile TO $'''%Root%\\data\\run\\report_lines.txt'''
+SET PdfsFile TO $'''%Root%\\data\\run\\report_pdfs.txt'''
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [START] Reporter''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+# --- Get everything that hasn't been reported ---
+Database.Connect.Connect ConnectionString: $'''Provider=Microsoft.ACE.OLEDB.16.0;Data Source=%Root%\\data\\queue.accdb''' Connection=> Queue
+Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT Id, LineRef, LineStatus, LineJson, Reason FROM QueueLines WHERE ReportedAt IS NULL ORDER BY Id''' Timeout: 30 Result=> QueueRows
+Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT FileName, Reason FROM Pdfs WHERE PdfStatus = \'needs_person\' AND ReportedAt IS NULL ORDER BY FileName''' Timeout: 30 Result=> PdfRows
+# --- Save it for the script, one row per line with ~~ between the values ---
+File.WriteText File: LinesFile TextToWrite: $'''%''%''' AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
+File.WriteText File: PdfsFile TextToWrite: $'''%''%''' AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
+LOOP FOREACH QueueRow IN QueueRows
+    File.WriteText File: LinesFile TextToWrite: $'''%QueueRow[0]%~~%QueueRow[1]%~~%QueueRow[2]%~~%QueueRow[3]%~~%QueueRow[4]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+END
+LOOP FOREACH PdfRow IN PdfRows
+    File.WriteText File: PdfsFile TextToWrite: $'''%PdfRow[0]%~~%PdfRow[1]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+END
+# --- Build the workbook and the email text ---
+Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\build_report.py\' --root \'%Root%\'; if ($answer) { $answer } else { \'{\"new_count\":0,\"problem\":\"Python did not run. Check python_exe in config.json.\"}\' }''' ScriptOutput=> HelperOutput
+Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> Report
+IF Report.problem <> $'''%''%''' THEN
+    SET Summary TO $'''STOPPED: %Report.problem%'''
+ELSE
+    IF Report.new_count = 0 THEN
+        SET Summary TO $'''Nothing new since the last report, so no email.'''
+    ELSE
+        IF Config.send_email = $'''yes''' THEN
+            # --- Send it, then mark it reported. In that order, a crash can repeat a report but never lose one ---
+            Outlook.Launch Instance=> OutlookInstance
+            Outlook.SendEmailThroughOutlook.SendEmail Instance: OutlookInstance Account: Config.mail_account SendTo: Config.report_to Subject: Report.mail_subject Body: Report.mail_body IsBodyHtml: True IsDraft: False Attachments: Report.workbook
+            Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE QueueLines SET ReportedAt = Now() WHERE Id IN (%Report.line_ids%)''' Timeout: 30 Result=> SqlResult
+            Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE Pdfs SET ReportedAt = Now() WHERE FileName IN (%Report.pdf_names_sql%)''' Timeout: 30 Result=> SqlResult
+            SET Summary TO $'''Sent. %Report.mail_subject%'''
+        ELSE
+            SET Summary TO $'''Not sent, because send_email is no. %Report.mail_subject%. Saved to %Report.workbook%'''
+        END
+    END
+END
+Database.Close Connection: Queue
+# --- Say how it went ---
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [END] %Summary%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+IF Config.show_messages = $'''yes''' THEN
+    Display.ShowMessageDialog.ShowMessage Title: $'''Reporter''' Message: Summary Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> Pressed
+END

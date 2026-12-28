@@ -1,0 +1,73 @@
+# === FLOW 1: DISPATCHER. Reads new EOB PDFs and adds their lines to the queue. Safe to rerun. ===
+# Change this one folder. Every other setting is in config.json.
+SET Root TO $'''C:\\Users\\Joshua\\Projects\\powerautomate-eob-denials'''
+File.ReadTextFromFile.ReadText File: $'''%Root%\\config.json''' Encoding: File.TextFileEncoding.UTF8 Content=> ConfigText
+Variables.ConvertJsonToCustomObject Json: ConfigText CustomObject=> Config
+SET LogFile TO $'''%Root%\\data\\logs\\dispatcher.log'''
+SET LinesAdded TO 0
+SET PdfsRead TO 0
+SET PdfsSkipped TO 0
+SET PdfsForPerson TO 0
+SET StopReason TO $'''%''%'''
+# --- Open the queue and find the PDFs ---
+Database.Connect.Connect ConnectionString: $'''Provider=Microsoft.ACE.OLEDB.16.0;Data Source=%Root%\\data\\queue.accdb''' Connection=> Queue
+Folder.GetFiles Folder: Config.pdf_folder FileFilter: $'''*.pdf''' IncludeSubfolders: False FailOnAccessDenied: True SortBy1: Folder.SortBy.NoSort SortDescending1: False SortBy2: Folder.SortBy.NoSort SortDescending2: False SortBy3: Folder.SortBy.NoSort SortDescending3: False Files=> Pdfs
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [START] Dispatcher: %Pdfs.Count% PDFs in %Config.pdf_folder%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+LOOP FOREACH Pdf IN Pdfs
+    # --- Skip a PDF that is already finished and hasn't changed since ---
+    Text.Replace.ReplaceText Text: Pdf.Name TextToFind: $'''\'''' IgnoreCase: False ReplaceWith: $'''\'\'''' ActivateEscapeSequences: False ComparisonType: Text.TextComparisonType.CultureSensitive Result=> FileSql
+    SET Fingerprint TO $'''%Pdf.Size% %Pdf.LastModified%'''
+    Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT PdfStatus FROM Pdfs WHERE FileName = \'%FileSql%\' AND Fingerprint = \'%Fingerprint%\'''' Timeout: 30 Result=> Finished
+    IF Finished.RowsCount > 0 THEN
+        SET PdfsSkipped TO PdfsSkipped + 1
+    ELSE
+        # --- Read it. A scan has no text, so the helper sends it to a person ---
+        SET PdfText TO $'''%''%'''
+        Pdf.ExtractTextFromPDF.ExtractText PDFFile: Pdf DetectLayout: False ExtractedText=> PdfText
+        ON ERROR
+
+        END
+        File.WriteText File: $'''%Root%\\data\\run\\eob_text.txt''' TextToWrite: PdfText AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
+        Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\read_eob.py\' --text \'%Root%\\data\\run\\eob_text.txt\' --file \'%FileSql%\' --facts \'%Config.facts_file%\'; if ($answer) { $answer } else { \'{\"status\":\"stop\",\"reason\":\"Python did not run. Check python_exe in config.json.\"}\' }''' ScriptOutput=> HelperOutput
+        Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> Eob
+        IF Eob.status = $'''stop''' THEN
+            SET StopReason TO Eob.reason
+            EXIT LOOP
+        END
+        # --- Add each line once. The unique index on LineRef backs this up ---
+        SET AddedHere TO 0
+        LOOP FOREACH EobLine IN Eob.lines
+            Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT LineRef FROM QueueLines WHERE LineRef = \'%EobLine.reference_sql%\'''' Timeout: 30 Result=> AlreadyQueued
+            IF AlreadyQueued.RowsCount = 0 THEN
+                Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''INSERT INTO QueueLines (LineRef, LineStatus, Tries, LineJson, AddedAt) VALUES (\'%EobLine.reference_sql%\', \'New\', 0, \'%EobLine.line_json_sql%\', Now())''' Timeout: 30 Result=> SqlResult
+                SET AddedHere TO AddedHere + 1
+            END
+        END
+        # --- Mark the PDF finished last, so a crash before this point just reads it again ---
+        Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''DELETE FROM Pdfs WHERE FileName = \'%FileSql%\'''' Timeout: 30 Result=> SqlResult
+        Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''INSERT INTO Pdfs (FileName, Fingerprint, PdfStatus, Reason, LinesFound, CheckedAt) VALUES (\'%FileSql%\', \'%Fingerprint%\', \'%Eob.status%\', \'%Eob.reason_sql%\', %Eob.found%, Now())''' Timeout: 30 Result=> SqlResult
+        SET LinesAdded TO LinesAdded + AddedHere
+        IF Eob.status = $'''needs_person''' THEN
+            SET PdfsForPerson TO PdfsForPerson + 1
+        ELSE
+            SET PdfsRead TO PdfsRead + 1
+        END
+        DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+        Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+        File.WriteText File: LogFile TextToWrite: $'''%Stamp% %Pdf.Name%: %Eob.status%, %Eob.found% lines found, %AddedHere% added. %Eob.reason%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    END
+END
+Database.Close Connection: Queue
+# --- Say how it went ---
+SET Summary TO $'''%LinesAdded% lines added. PDFs: %PdfsRead% read, %PdfsForPerson% need a person, %PdfsSkipped% already done.'''
+IF StopReason <> $'''%''%''' THEN
+    SET Summary TO $'''STOPPED EARLY: %StopReason% %Summary%'''
+END
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [END] %Summary%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+IF Config.show_messages = $'''yes''' THEN
+    Display.ShowMessageDialog.ShowMessage Title: $'''Dispatcher''' Message: Summary Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> Pressed
+END

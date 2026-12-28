@@ -1,0 +1,13 @@
+{
+  "pdf_folder": "C:\\Users\\YourName\\Projects\\eob_test",
+  "agent_folder": "C:\\Users\\YourName\\Projects\\eob-denial-agent",
+  "python_exe": "C:\\Users\\YourName\\Projects\\eob-denial-agent\\.venv\\Scripts\\python.exe",
+  "facts_file": "C:\\Users\\YourName\\Projects\\eob-denial-agent\\denial_test_lines.csv",
+  "max_tries": 3,
+  "stop_after_errors": 6,
+  "lines_per_run": 0,
+  "send_email": "no",
+  "mail_account": "robot@example.com",
+  "report_to": "billing@example.com",
+  "show_messages": "yes"
+}
