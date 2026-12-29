@@ -101,7 +101,26 @@ Old workbooks can stay in `data\reviewed`, but their unused answers are logged a
 | Run the reviewer again | Nothing closed, 2 already recorded |
 | Next report | 2 closed by a person, 18 still waiting |
 
-The harder cases were only run in a simulator, with all 130 test lines, saved model answers and SQLite in place of Access. It refused unknown actions, conflicting answers, unknown lines, unreadable files and answers to lines that had been worked again. It was also stopped at 98 points, and a rerun finished correctly each time.
+Then the harder cases, in Power Automate on the same queue. The counts were predicted before each run, and all of them matched:
+
+| Test | Result |
+|---|---|
+| Four more workbooks: 13 answers, a damaged file and an old report | 6 lines closed, 1 answer already recorded, 6 answers and both files refused, 12 still open |
+| Why the 6 answers were refused | An action that isn't on the list, a reason that no longer matched the queue, a line that isn't in the queue, a line that was already done, and two that disagreed with a recorded answer |
+| Notes | One with quotes, a percent sign, accents and SQL came through intact, and so did one with 2,993 characters |
+| Run it again | Nothing closed |
+
+Then I had it stopped partway, with all 18 open lines answered, and checked the Access file after each stop:
+
+| Stopped | What was in the queue | Overrides |
+|---|---|---|
+| While saving the queue for the script | Nothing changed | None added |
+| After the script, before any line was closed | Nothing changed | All 6 saved |
+| Partway through closing lines | 12 of 18 closed, matching the log | Still 6, none repeated |
+| Not stopped | All 18 closed, each with the right action | Still 6 |
+| Run again | Nothing closed, 20 already recorded | Still 6 |
+
+No other line was touched. The queue was put back after each set of tests. In a simulator, with SQLite in place of Access, it was stopped at 98 points, and a rerun finished correctly each time.
 
 **The 14 sample PDFs.** Their only denials that need a note are CO-97, and rules decide the action on every line.
 

@@ -120,7 +120,7 @@ def review(root: Path, agent: str) -> dict:
     for number, reference, status, decided, line_json, reason in rows_from(root / "data/run/review_lines.txt", 6):
         queue[reference] = {"id": number, "status": status, "decided": decided if decided in CHOICES else "",
                             "line": line_json, "reason": reason}
-    updates, rejected, already, overrides = [], [], 0, 0
+    updates, rejected, already, overrides, undecided = [], [], 0, 0, []
     books = [b for b in (root / "data/reviewed").glob("*.xlsx") if not b.name.startswith("~$")]
     for book in sorted(books, key=lambda b: (b.stat().st_mtime, b.name)):
         def reject(why: str) -> None:
@@ -130,14 +130,17 @@ def review(root: Path, agent: str) -> dict:
         except PermissionError:
             reject("it is open in another program. Close it and run this again.")
             continue
+        except (zipfile.BadZipFile, KeyError, ET.ParseError):
+            reject("it is damaged or isn't an Excel workbook, so nothing in it was used")
+            continue
         except Exception as error:
             reject(f"can't be read, because {error}")
             continue
         for row in rows:
             name, note, answered = row["Claim line"], row[NOTE], row[ANSWER]
             if not answered:
-                if note:
-                    reject(f"{name} has a note but no action, so it is still open")
+                if note or row[KNOWN]:
+                    undecided.append((book.name, name))
                 continue
             choice = answered.lower().replace(" ", "_")
             item = queue.get(name)
@@ -175,6 +178,11 @@ def review(root: Path, agent: str) -> dict:
                 updates.append({"line_id": item["id"], "line_ref": name, "choice": choice,
                                 "note_sql": note.replace("'", "''"), "details": details})
                 item["decided"] = choice  # so a second workbook in this run can't change it
+    # Checked last, because another workbook may have answered the line
+    for book_name, name in undecided:
+        item = queue.get(name)
+        if item and item["status"] in OPEN and not item["decided"]:
+            rejected.append({"details": f"{book_name}: {name} has something filled in but no action, so it is still open"})
     still_open = sum(item["status"] in OPEN and not item["decided"] for item in queue.values())
     summary = f"{len(updates)} closed by a person, {len(rejected)} not used, {already} already recorded. {still_open} still open."
     if overrides:
