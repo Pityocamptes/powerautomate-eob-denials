@@ -1,4 +1,4 @@
-# === FLOW 3: REPORTER. Emails an Excel report of everything not reported yet. Safe to rerun. ===
+# === FLOW 3: REPORTER. Emails an Excel report of everything not reported yet, and what is still open. Safe to rerun. ===
 # Change this one folder. Every other setting is in config.json.
 SET Root TO $'''C:\\Users\\Joshua\\Projects\\powerautomate-eob-denials'''
 File.ReadTextFromFile.ReadText File: $'''%Root%\\config.json''' Encoding: File.TextFileEncoding.UTF8 Content=> ConfigText
@@ -9,15 +9,15 @@ SET PdfsFile TO $'''%Root%\\data\\run\\report_pdfs.txt'''
 DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
 Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
 File.WriteText File: LogFile TextToWrite: $'''%Stamp% [START] Reporter''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
-# --- Get everything that hasn't been reported ---
+# --- Get everything that hasn't been reported, and lines still open that were last reported before today ---
 Database.Connect.Connect ConnectionString: $'''Provider=Microsoft.ACE.OLEDB.16.0;Data Source=%Root%\\data\\queue.accdb''' Connection=> Queue
-Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT Id, LineRef, LineStatus, LineJson, Reason FROM QueueLines WHERE ReportedAt IS NULL ORDER BY Id''' Timeout: 30 Result=> QueueRows
+Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT Id, LineRef, LineStatus, LineJson, DateDiff(\'d\', FinishedAt, Now()), IIF(ReportedAt IS NULL, 0, 1), ReviewAction, ReviewNote, Reason FROM QueueLines WHERE ReportedAt IS NULL OR (LineStatus IN (\'NeedsPerson\', \'Failed\') AND ReportedAt < Date()) ORDER BY Id''' Timeout: 30 Result=> QueueRows
 Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT FileName, Reason FROM Pdfs WHERE PdfStatus = \'needs_person\' AND ReportedAt IS NULL ORDER BY FileName''' Timeout: 30 Result=> PdfRows
 # --- Save it for the script, one row per line with ~~ between the values ---
 File.WriteText File: LinesFile TextToWrite: $'''%''%''' AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
 File.WriteText File: PdfsFile TextToWrite: $'''%''%''' AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
 LOOP FOREACH QueueRow IN QueueRows
-    File.WriteText File: LinesFile TextToWrite: $'''%QueueRow[0]%~~%QueueRow[1]%~~%QueueRow[2]%~~%QueueRow[3]%~~%QueueRow[4]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    File.WriteText File: LinesFile TextToWrite: $'''%QueueRow[0]%~~%QueueRow[1]%~~%QueueRow[2]%~~%QueueRow[3]%~~%QueueRow[4]%~~%QueueRow[5]%~~%QueueRow[6]%~~%QueueRow[7]%~~%QueueRow[8]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
 END
 LOOP FOREACH PdfRow IN PdfRows
     File.WriteText File: PdfsFile TextToWrite: $'''%PdfRow[0]%~~%PdfRow[1]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8

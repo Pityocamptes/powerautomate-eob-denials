@@ -14,7 +14,7 @@ $reset = 0
 foreach ($name in $names) {
     $sql = $name.Replace("'", "''")
     if ($queue.Execute("SELECT COUNT(*) FROM QueueLines WHERE LineRef = '$sql'").Fields.Item(0).Value -gt 0) {
-        $queue.Execute("UPDATE QueueLines SET LineStatus = 'New', Tries = 0, Reason = NULL, FinishedAt = NULL, ReportedAt = NULL WHERE LineRef = '$sql'") | Out-Null
+        $queue.Execute("UPDATE QueueLines SET LineStatus = 'New', Tries = 0, Reason = NULL, FinishedAt = NULL, ReportedAt = NULL, ReviewAction = NULL, ReviewNote = NULL, ReviewedAt = NULL WHERE LineRef = '$sql'") | Out-Null
         $reset++
     }
 }

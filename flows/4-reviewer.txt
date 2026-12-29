@@ -1,0 +1,45 @@
+# === FLOW 4: REVIEWER. Records what people answered in the report workbooks. Safe to rerun. ===
+# Change this one folder. Every other setting is in config.json.
+SET Root TO $'''C:\\Users\\Joshua\\Projects\\powerautomate-eob-denials'''
+File.ReadTextFromFile.ReadText File: $'''%Root%\\config.json''' Encoding: File.TextFileEncoding.UTF8 Content=> ConfigText
+Variables.ConvertJsonToCustomObject Json: ConfigText CustomObject=> Config
+SET LogFile TO $'''%Root%\\data\\logs\\reviewer.log'''
+SET LinesFile TO $'''%Root%\\data\\run\\review_lines.txt'''
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [START] Reviewer: reading data\\reviewed''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+# --- Save the queue for the script, one row per line with ~~ between the values ---
+Database.Connect.Connect ConnectionString: $'''Provider=Microsoft.ACE.OLEDB.16.0;Data Source=%Root%\\data\\queue.accdb''' Connection=> Queue
+Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''SELECT Id, LineRef, LineStatus, ReviewAction, LineJson, Reason FROM QueueLines ORDER BY Id''' Timeout: 30 Result=> QueueRows
+File.WriteText File: LinesFile TextToWrite: $'''%''%''' AppendNewLine: False IfFileExists: File.IfFileExists.Overwrite Encoding: File.FileEncoding.UTF8
+LOOP FOREACH QueueRow IN QueueRows
+    File.WriteText File: LinesFile TextToWrite: $'''%QueueRow[0]%~~%QueueRow[1]%~~%QueueRow[2]%~~%QueueRow[3]%~~%QueueRow[4]%~~%QueueRow[5]%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+END
+# --- Read and check the answers ---
+Scripting.RunPowershellScript.RunScript Script: $'''$answer = & \'%Config.python_exe%\' \'%Root%\\scripts\\read_reviews.py\' --root \'%Root%\' --agent \'%Config.agent_folder%\'; if ($answer) { $answer } else { \'{\"problem\":\"Python did not run. Check python_exe in config.json.\",\"updates\":[],\"rejected\":[],\"summary\":\"\"}\' }''' ScriptOutput=> HelperOutput
+Variables.ConvertJsonToCustomObject Json: HelperOutput CustomObject=> Reviews
+IF Reviews.problem <> $'''%''%''' THEN
+    SET Summary TO $'''STOPPED: %Reviews.problem%'''
+ELSE
+    # --- Close each answered line. ReportedAt is cleared so the next report shows it as closed ---
+    LOOP FOREACH Review IN Reviews.updates
+        Database.ExecuteSqlStatement.Execute Connection: Queue Statement: $'''UPDATE QueueLines SET LineStatus = \'Reviewed\', ReviewAction = \'%Review.choice%\', ReviewNote = \'%Review.note_sql%\', ReviewedAt = Now(), ReportedAt = NULL WHERE Id = %Review.line_id% AND LineStatus IN (\'NeedsPerson\', \'Failed\')''' Timeout: 30 Result=> SqlResult
+        DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+        Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+        File.WriteText File: LogFile TextToWrite: $'''%Stamp% %Review.line_ref%: %Review.details%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    END
+    LOOP FOREACH Unused IN Reviews.rejected
+        DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+        Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+        File.WriteText File: LogFile TextToWrite: $'''%Stamp% NOT USED. %Unused.details%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+    END
+    SET Summary TO Reviews.summary
+END
+Database.Close Connection: Queue
+# --- Say how it went ---
+DateTime.GetCurrentDateTime.Local DateTimeFormat: DateTime.DateTimeFormat.DateAndTime CurrentDateTime=> TimeNow
+Text.ConvertDateTimeToText.FromCustomDateTime DateTime: TimeNow CustomFormat: $'''yyyy-MM-dd HH:mm:ss''' Result=> Stamp
+File.WriteText File: LogFile TextToWrite: $'''%Stamp% [END] %Summary%''' AppendNewLine: True IfFileExists: File.IfFileExists.Append Encoding: File.FileEncoding.UTF8
+IF Config.show_messages = $'''yes''' THEN
+    Display.ShowMessageDialog.ShowMessage Title: $'''Reviewer''' Message: Summary Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> Pressed
+END

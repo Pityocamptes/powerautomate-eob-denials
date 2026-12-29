@@ -1,6 +1,7 @@
 """Build the Excel report and the email text. Flow 3 (reporter) runs this.
 
-The flow writes the queue rows it hasn't reported yet to a text file, one per line, with
+The flow writes the queue rows it hasn't reported yet, and the open ones it last reported before
+today, to a text file, one per line, with
 ~~ between the values. This sorts them, fills in templates/report_template.xlsx, saves
 the workbook, and prints JSON for the flow:
 
@@ -18,14 +19,18 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-DECIDE, FIX, FAILED, CHECK, RULES, WAITING, PDF = range(7)
+DECIDE, FIX, FAILED, CHECK, RULES, WAITING, PDF, STILL_OPEN, CLOSED = range(9)
 OUTCOMES = {DECIDE: ("Needs a decision", "A person decides what to do with this line"),
             FIX: ("Fix the note", "A person fixes the note. The text is on the Notes sheet."),
             FAILED: ("Robot could not finish", "Put it back with retry_line.ps1, or work it by hand"),
             CHECK: ("Check before use", "Someone reads the note or action before it is used"),
             RULES: ("Settled by rules", "Enter the action in the billing system. No review needed."),
             WAITING: ("Not worked yet", "Run the performer"),
-            PDF: ("PDF not read", "Enter it by hand, or fix the PDF and run the dispatcher again")}
+            PDF: ("PDF not read", "Enter it by hand, or fix the PDF and run the dispatcher again"),
+            STILL_OPEN: ("Open from an earlier report", "Nobody has answered these yet"),
+            CLOSED: ("Closed by a person", "Enter the action in the billing system")}
+# The columns a person fills in on the "Needs a person" sheet. read_reviews.py looks for these names.
+ANSWER, NOTE, KNOWN = "Your action", "Your note", "Could the robot have known?"
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 MAX_IN_EMAIL = 25
@@ -41,6 +46,9 @@ def rows_from(path: str, columns: int) -> list:
             rows.append(parts)
         elif rows and text.strip():
             rows[-1][-1] += " " + text.strip()
+        elif text.strip():
+            raise ValueError(f"The flow saved {len(parts)} values per row and this script needs {columns}. "
+                             "Paste the newest version of the flow from the flows folder.")
     return rows
 
 
@@ -54,6 +62,8 @@ def sort_line(status: str, reason: str, result: dict | None) -> tuple:
     """Which outcome a queue row belongs to, and why."""
     if status in ("New", "InProgress"):
         return WAITING, "Waiting in the queue"
+    if status == "Reviewed":
+        return CLOSED, reason
     if status == "Failed":
         return FAILED, reason or "No reason was saved"
     if result is None:
@@ -70,30 +80,33 @@ def build(queue: list, pdfs: list, results: Path) -> dict:
     counts, billed = dict.fromkeys(OUTCOMES, 0), dict.fromkeys(OUTCOMES, 0.0)
     person, notes, lines, ids = [], [], [], []
     items = [(row, json.loads(row[3])) for row in queue]
-    for (number, reference, status, _, reason), item in sorted(items, key=lambda i: -float(i[1]["billed"])):
+    for (number, reference, status, _, days, seen, chosen, answer_note, reason), item in sorted(items, key=lambda i: -float(i[1]["billed"])):
         saved = results / (reference.replace("|", "_line_") + ".json")
         result = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() and status in ("Done", "NeedsPerson") else None
         outcome, why = sort_line(status, reason, result)
         amount = float(item["billed"])
-        counts[outcome] += 1
-        billed[outcome] += amount
+        count_as = STILL_OPEN if seen == "1" and outcome in (DECIDE, FIX, FAILED) else outcome
+        counts[count_as] += 1
+        billed[count_as] += amount
         if outcome != WAITING:
             ids.append(number)
         name, todo = OUTCOMES[outcome]
-        action = (result or {}).get("action", "").replace("_", " ").capitalize()
+        if outcome == CLOSED:
+            why = answer_note or "No note"
+        action = (chosen if outcome == CLOSED else (result or {}).get("action", "")).replace("_", " ").capitalize()
         procedure = f"{item['code']} {item['description']}"
         lines.append([reference, name, item["claim_number"], item["patient_name"], procedure, item["dos"], amount,
                       item["reason_codes"], action, why])
         if outcome in (DECIDE, FIX, FAILED):
             person.append([reference, name, item["claim_number"], item["patient_name"], procedure, item["dos"], amount,
-                           item["reason_codes"], why, todo])
+                           item["reason_codes"], why, todo, int(days) if days.isdigit() else None, "", "", ""])
         if result and result.get("note_body"):
             ready = "Read before sending" if outcome == CHECK else f"Fix first: {why}"
             notes.append([reference, ready, item["claim_number"], item["patient_name"], action, amount,
                           result["note_heading"], result["note_body"]])
     for file, reason in pdfs:
         counts[PDF] += 1
-        person.append([file, OUTCOMES[PDF][0], "", "", "", "", None, "", reason, OUTCOMES[PDF][1]])
+        person.append([file, OUTCOMES[PDF][0], "", "", "", "", None, "", reason, OUTCOMES[PDF][1], None, "", "", ""])
     notes.sort(key=lambda note: not note[1].startswith("Fix"))
     summary = [[OUTCOMES[o][0], counts[o], None if o == PDF else billed[o], OUTCOMES[o][1]] for o in OUTCOMES if counts[o]]
     return {"counts": counts, "ids": ids, "person": person, "notes": notes, "lines": lines, "summary": summary}
@@ -116,14 +129,20 @@ def write_email(report: dict) -> tuple:
         news.append(f"{many(worked, 'line')} worked, none need a person")
     if unread:
         news.append(f"{many(unread, 'PDF')} not read")
+    if counts[STILL_OPEN]:
+        news.append(f"{counts[STILL_OPEN]} still open")
+    if counts[CLOSED]:
+        news.append(f"{counts[CLOSED]} closed by a person")
     subject = "EOB denials: " + ", ".join(news)
 
     parts = ['<div style="font-family:Calibri,Arial,sans-serif;font-size:15px;color:#222">']
     if not report["person"]:
-        parts.append("<p><b>Nothing needs to be processed by hand.</b></p>")
+        parts.append("<p><b>Nothing new needs to be processed by hand.</b></p>")
     else:
         opening = [f"{many(manual, 'line')} {'needs' if manual == 1 else 'need'} to be processed by hand"] if manual else []
         opening += [f"{many(unread, 'PDF')} {'was' if unread == 1 else 'were'} not read"] if unread else []
+        old = counts[STILL_OPEN]
+        opening += [f"{many(old, 'line')} from an earlier report {'has' if old == 1 else 'have'} no answer yet"] if old else []
         parts.append(f"<p><b>{', and '.join(opening)}.</b></p><table style=\"border-collapse:collapse;font-size:14px\"><tr>")
         for name in ("Claim line", "Claim number", "Billed", "Denial", "Why", "What to do"):
             parts.append(f'<th style="padding:6px 10px;border-bottom:2px solid #444;text-align:left">{name}</th>')
@@ -136,12 +155,18 @@ def write_email(report: dict) -> tuple:
         parts.append("</table>")
         if len(report["person"]) > MAX_IN_EMAIL:
             parts.append(f"<p>{len(report['person']) - MAX_IN_EMAIL} more are on the Needs a person sheet.</p>")
+        if manual or old:
+            parts.append("<p><b>To answer:</b> fill in the yellow columns on the Needs a person sheet and use Save As to put "
+                         "the workbook in data\\reviewed. Leave a line blank if you haven't decided. It will be listed again.</p>")
     rest = []
     drafted = sum(note[1] == "Read before sending" for note in report["notes"])
     if drafted:
         rest.append(f"{many(drafted, 'drafted note')} to read before sending. The text is on the Notes sheet.")
     if counts[CHECK] > drafted:
         rest.append(f"{many(counts[CHECK] - drafted, 'line')} where the AI model chose the action. Check before use.")
+    if counts[CLOSED]:
+        rest.append(f"{many(counts[CLOSED], 'line')} closed by a person. The action still has to be entered in the "
+                    "billing system.")
     if counts[RULES]:
         rest.append(f"{many(counts[RULES], 'line')} settled by rules, no review needed. The robot doesn't post to the "
                     "billing system, so the action still has to be entered.")
@@ -210,7 +235,7 @@ def main() -> None:
     root = Path(args.root)
     answer = {"new_count": 0, "problem": ""}
     try:
-        report = build(rows_from(root / "data/run/report_lines.txt", 5), rows_from(root / "data/run/report_pdfs.txt", 2),
+        report = build(rows_from(root / "data/run/report_lines.txt", 9), rows_from(root / "data/run/report_pdfs.txt", 2),
                        root / "data/results")
         answer["new_count"] = len(report["ids"]) + report["counts"][PDF]
         if answer["new_count"]:

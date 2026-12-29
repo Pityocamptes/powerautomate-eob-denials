@@ -1,6 +1,6 @@
 # EOB Denial Automation (Power Automate Desktop)
 
-Three Power Automate Desktop flows that take EOB PDFs to worked denials, with a queue built in Access. The dispatcher reads each PDF and queues its claim lines. The performer runs a denial agent on each line: rules or a local AI model choose the action, and code writes the note from a template. The reporter emails an Excel workbook of the results and lists what has to be processed by hand. All data is fake.
+Four Power Automate Desktop flows that take EOB PDFs to worked denials, with a queue built in Access. The dispatcher reads each PDF and queues its claim lines. The performer runs a denial agent on each line: rules or a local AI model choose the action, and code writes the note from a template. The reporter emails an Excel workbook of the results and lists what has to be processed by hand. The reviewer records what people decided and closes those lines. All data is fake.
 
 This is the Power Automate version of [uipath-eob-denial-automation](https://github.com/Pityocamptes/uipath-eob-denial-automation). Both run the same agent from [eob-denial-agent](https://github.com/Pityocamptes/eob-denial-agent), so you need a copy of that repo on the same PC. The rules, prompts and checker stay there.
 
@@ -10,9 +10,10 @@ It runs on the free version of Power Automate Desktop with a personal Microsoft 
 |---|---|---|
 | `1-dispatcher.txt` | dispatcher | Reads the text of each PDF, checks that the lines add up to the claim totals, and adds one queue row per claim line. |
 | `2-performer.txt` | performer | Takes one line at a time, runs `work_line.py` on it and records the result. |
-| `3-reporter.txt` | reporter | Fills in an Excel template with everything not reported yet and emails it from Outlook. |
+| `3-reporter.txt` | reporter | Fills in an Excel template with everything not reported yet, plus what is still open, and emails it from Outlook. |
+| `4-reviewer.txt` | reviewer | Reads the answers people typed into the workbook, checks them and closes those lines in the queue. |
 
-The flows handle the queue, the files, the retries and the email. Small Python scripts read the EOB text, load the generated denials, call the agent, build the workbook and check a test run against the answer key. They use only what comes with Python.
+The flows handle the queue, the files, the retries and the email. Small Python scripts read the EOB text, load the generated denials, call the agent, build the workbook, read the answers and check a test run against the answer key. They use only what comes with Python.
 
 ## The queue
 
@@ -21,7 +22,7 @@ The free version of Power Automate has no work queues, so this one is an Access 
 | In Orchestrator | Here |
 |---|---|
 | Enforce unique references | A unique index on `LineRef` (`file\|line`) |
-| New, In Progress, Successful, Failed | `New`, `InProgress`, `Done`, `NeedsPerson`, `Failed` |
+| New, In Progress, Successful, Failed | `New`, `InProgress`, `Done`, `NeedsPerson`, `Failed`, `Reviewed` |
 | Auto Retry | The line goes back to `New` until `max_tries`. Retries wait until the other lines are done. |
 | Retry Item | `scripts\retry_line.ps1 "EOB_08_Summit.pdf\|1"` |
 | Queue view | `scripts\show_queue.ps1` |
@@ -41,6 +42,8 @@ Every flow is safe to rerun, including after a crash partway through.
 | Several lines in a row hit errors | The performer stops after `stop_after_errors`. |
 | Everything was already reported | The reporter sends nothing. |
 | The reporter stopped after sending but before saving that | It repeats that report. It never loses one. |
+| The reviewer already recorded an answer | It skips it. |
+| The reviewer stopped partway | It records the rest. |
 
 ## What goes to a person
 
@@ -55,9 +58,50 @@ Every flow is safe to rerun, including after a crash partway through.
 
 Patient names are in the workbook, not in the email text.
 
+## How a person answers
+
+1. Open the report workbook and go to the **Needs a person** sheet.
+2. Fill in the yellow columns:
+
+| Column | What to put |
+|---|---|
+| Your action | Pick from the list. **Leave it blank if you haven't decided.** |
+| Your note | Optional |
+| Could the robot have known? | **Yes** only if everything needed was already on the claim line. **No** if you had to look something up. |
+
+3. Use **Save As** to put the workbook in `data\reviewed`, then run flow 4. Saving over the copy in `data\reports` doesn't count, so you can stop partway and come back. The next report lists those lines as closed.
+
+What flow 4 does with the answers:
+
+- **A blank stays open.** The line is listed again in the first report on a later day, with how many days it has been open.
+- **An answer it can't use changes nothing.** That covers an unknown action, a line that isn't in the queue, a line that isn't waiting for a person, or a line that was worked again after the report was made. The log says why.
+- **The first answer counts.** If another workbook disagrees, the log says so and the first answer stays.
+- **Only the model's mistakes become overrides.** Sending a line to a person because a fact was missing is the right call, not a mistake. An override is saved only if the person says the robot could have known, the action is different, and the model made the decision. If a rule made it, the log says to check the policy.
+
+Overrides go to `data\overrides_to_add.csv`. To make them test cases, add them to the agent repo and run its `add_cases.py`:
+
+```powershell
+cd C:\Users\YourName\Projects\eob-denial-agent
+Get-Content ..\powerautomate-eob-denials\data\overrides_to_add.csv -Encoding UTF8 | Select-Object -Skip 1 | Add-Content overrides.csv -Encoding UTF8
+python add_cases.py
+```
+
+Old workbooks can stay in `data\reviewed`, but their unused answers are logged again on every run. Remove them once they're sorted out.
+
 ## Status
 
-**All three flows run end to end on my PC,** with the local model, the Access queue and classic Outlook.
+**All four flows run on my PC,** with the local model, the Access queue and classic Outlook.
+
+**The reviewer,** run on December 29 with 20 lines waiting for a person:
+
+| Test | Result |
+|---|---|
+| Two answers, and one note with no action | 2 lines closed, 1 not used, 18 still open |
+| Overrides saved | 1. The other answer needed something that wasn't on the line, so it didn't count as a mistake. |
+| Run the reviewer again | Nothing closed, 2 already recorded |
+| Next report | 2 closed by a person, 18 still waiting |
+
+The harder cases were only run in a simulator, with all 130 test lines, saved model answers and SQLite in place of Access. It refused unknown actions, conflicting answers, unknown lines, unreadable files and answers to lines that had been worked again. It was also stopped at 98 points, and a rerun finished correctly each time.
 
 **The 14 sample PDFs.** Their only denials that need a note are CO-97, and rules decide the action on every line.
 
@@ -116,7 +160,7 @@ cd C:\Users\YourName\Projects\eob-denial-agent
 .venv\Scripts\python.exe work_line.py --check
 ```
 
-**3. Make your settings file and the queue**
+**3. Make your settings file and the queue.** If you already have a queue, run `setup_queue.ps1` again. It adds the new columns and keeps your lines.
 
 ```powershell
 cd C:\Users\YourName\Projects\powerautomate-eob-denials
@@ -143,7 +187,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_queue.ps1
 
 **5. Change one folder in each flow.** The first `SET Root TO` line in each file in `flows` is the project folder on my PC. Change it to yours, with the backslashes doubled. It is the only location inside the flows.
 
-**6. Create the three flows.** For each file in `flows`:
+**6. Create the four flows.** For each file in `flows`:
 
 1. In Power Automate, create a flow in **Sequence** mode with **Power Fx off**.
 2. Copy the whole file, click the empty area of the designer and press **Ctrl+V**.
@@ -151,7 +195,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_queue.ps1
 
 If nothing appears when you paste, paste about 30 lines at a time to find the one your version doesn't accept.
 
-**7. Run them in order:** dispatcher, performer, reporter. To see the AI model decide something, set `load_test_lines` to `yes`. For a first try, set `lines_per_run` to 3 and leave `send_email` as `no`. Open classic Outlook before you turn sending on.
+**7. Run them in order:** dispatcher, performer, reporter. Run the reviewer once someone has saved a workbook in `data\reviewed`. To see the AI model decide something, set `load_test_lines` to `yes`. For a first try, set `lines_per_run` to 3 and leave `send_email` as `no`. Open classic Outlook before you turn sending on.
 
 Logs are in `data\logs`, one file per flow.
 
@@ -161,6 +205,8 @@ Logs are in `data\logs`, one file per flow.
 - **Only two payer layouts.** `read_eob.py` is written for the Acme and Summit samples. Any other layout goes to a person.
 - **The generated denials aren't on any PDF.** They use the sample claims' numbers and patients.
 - **Facts come from a file.** An EOB doesn't say which modifier was right. The dispatcher reads that from `denial_test_lines.csv`. A real version would get it from the billing system.
-- **Nothing collects the reviewer's answer.** The report lists each line once, without following up on whether it was handled.
+- **The reviewer closes claim lines, not PDFs.** A PDF that couldn't be read is reported once, with no follow-up.
+- **Closed means decided, not done.** Someone still has to enter the action in the billing system and fix or send the note.
+- **It doesn't record who answered,** only what they chose and when it was read.
 - **The report is a plain email attachment.** With real patient data it would need encryption, or a link to a secured folder.
 - **The free version runs attended,** started by hand.
